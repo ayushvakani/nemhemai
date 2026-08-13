@@ -9,12 +9,32 @@ release/
 .env.*
 !.env.example
 
+# Python
 __pycache__/
+workflow/__pycache__/
+*.py[cod]
+*.pyo
 .venv/
+venv/
+backend/venv/
+env/
+
+# Logs & temp
+*.log
+*.bak
+*.backup
+
+# Large data / uploads
+uploads/
+csv_uploads/
+india_district.geojson
+
+# Build artifacts
 agentsco/logs/
 auth/
 instruct/
-*.log
+
+# CSV outputs
 *.txt
 buildlog.txt
 out.txt
@@ -24,4 +44,7 @@ llm_context_results.csv
 results_lib.csv
 results_llm.csv
 user_prompts_results.csv
-csv_uploads/
+
+# Electron
+out/
+electron/dist/

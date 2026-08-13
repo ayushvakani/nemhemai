@@ -207,15 +207,17 @@ export function AnalyticsPanel({ open, onClose }: AnalyticsPanelProps) {
     // Cleanup fetch on unmount
     useEffect(() => () => { abortControllerRef.current?.abort(); }, []);
 
-    const handleKpiClick = async (metric: string) => {
+    const handleKpiClick = async (kpi: any) => {
         if (!datasetId) return;
-        setSelectedKpi(metric);
+        const metricLabel = kpi.label;
+        const metricCol = kpi.metric_col || kpi.label;
+        setSelectedKpi(metricLabel);
         setIsDrilldownLoading(true);
         setDrilldownCharts([]);
         try {
             const data = await apiFetch<{charts: ChartCard[]}>('/api/analytics/kpi-drilldown', {
                 method: 'POST',
-                body: JSON.stringify({ dataset_id: datasetId, metric })
+                body: JSON.stringify({ dataset_id: datasetId, metric: metricCol })
             });
             if (data.charts) {
                 setDrilldownCharts(data.charts);
@@ -392,28 +394,48 @@ export function AnalyticsPanel({ open, onClose }: AnalyticsPanelProps) {
         if (!customPrompt.trim() || !datasetId || addingCustom) return;
         
         const cid = 'custom_' + Date.now();
+        const promptToGenerate = customPrompt;
         setAddingCustom(true);
         setCustomPrompt('');
         setShowPromptBar(false);
         setCards(prev => [{
             id: cid,
-            title: customPrompt,
+            title: promptToGenerate,
             chart_config: {},
             loading: true
         }, ...prev]);
 
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
         try {
-            const res = await apiFetch(`/api/analytics/custom-chart`, {
+            const res = await apiFetch<any>(`/api/analytics/custom-chart`, {
                 method: 'POST',
-                body: JSON.stringify({ dataset_id: datasetId, prompt: customPrompt, state_filter: selectedState, city_filter: selectedCity })
+                body: JSON.stringify({ dataset_id: datasetId, prompt: promptToGenerate, state_filter: selectedState, city_filter: selectedCity }),
+                signal: controller.signal
             });
             if (res.error) throw new Error(res.error);
 
             setCards(prev => prev.map(c => c.id === cid ? { ...c, ...res.chart, id: res.chart?.id || cid, loading: false } : c));
         } catch (err: any) {
-            setCards(prev => prev.map(c => c.id === cid ? { ...c, error: err.message || 'Failed to generate', loading: false } : c));
+            if (err.name === 'AbortError') {
+                setCards(prev => prev.filter(c => c.id !== cid));
+                setCustomPrompt(promptToGenerate);
+                setShowPromptBar(true);
+            } else {
+                setCards(prev => prev.map(c => c.id === cid ? { ...c, error: err.message || 'Failed to generate', loading: false } : c));
+            }
         } finally {
             setAddingCustom(false);
+            if (abortControllerRef.current === controller) {
+                abortControllerRef.current = null;
+            }
+        }
+    };
+
+    const stopCustomGeneration = () => {
+        if (abortControllerRef.current) {
+            abortControllerRef.current.abort();
         }
     };
 
@@ -598,6 +620,7 @@ export function AnalyticsPanel({ open, onClose }: AnalyticsPanelProps) {
                 <div style={{ padding: '12px 28px', borderBottom: '1px solid rgba(255,255,255,0.06)', background: 'rgba(15,23,42,0.7)', display: 'flex', gap: 10, alignItems: 'center', flexShrink: 0 }}>
                     <input
                         ref={inputRef}
+                        type="text"
                         value={customPrompt}
                         onChange={e => setCustomPrompt(e.target.value)}
                         onKeyDown={handleKey}
@@ -605,10 +628,17 @@ export function AnalyticsPanel({ open, onClose }: AnalyticsPanelProps) {
                         disabled={addingCustom}
                         style={{ flex: 1, padding: '9px 14px', background: 'rgba(30,41,59,0.9)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 9, color: '#e2e8f0', fontSize: 13, outline: 'none', fontFamily: 'inherit' }}
                     />
-                    <button onClick={addCustom} disabled={!customPrompt.trim() || addingCustom}
-                        style={{ padding: '9px 20px', borderRadius: 9, background: customPrompt.trim() && !addingCustom ? 'linear-gradient(135deg,#34d399,#22d3ee)' : '#1e293b', border: 'none', color: customPrompt.trim() && !addingCustom ? '#071019' : '#475569', fontWeight: 600, fontSize: 13, cursor: customPrompt.trim() ? 'pointer' : 'not-allowed', fontFamily: 'inherit' }}>
-                        {addingCustom ? 'Generating…' : 'Generate Chart'}
-                    </button>
+                    {!addingCustom ? (
+                        <button onClick={addCustom} disabled={!customPrompt.trim()}
+                            style={{ padding: '9px 20px', borderRadius: 9, background: customPrompt.trim() ? 'linear-gradient(135deg,#34d399,#22d3ee)' : '#1e293b', border: 'none', color: customPrompt.trim() ? '#071019' : '#475569', fontWeight: 600, fontSize: 13, cursor: customPrompt.trim() ? 'pointer' : 'not-allowed', fontFamily: 'inherit' }}>
+                            Generate Chart
+                        </button>
+                    ) : (
+                        <button onClick={stopCustomGeneration}
+                            style={{ padding: '9px 20px', borderRadius: 9, background: 'rgba(239, 68, 68, 0.2)', border: '1px solid rgba(239, 68, 68, 0.5)', color: '#ef4444', fontWeight: 600, fontSize: 13, cursor: 'pointer', fontFamily: 'inherit' }}>
+                            Stop Generation
+                        </button>
+                    )}
                 </div>
             )}
 
@@ -645,7 +675,7 @@ export function AnalyticsPanel({ open, onClose }: AnalyticsPanelProps) {
                 {datasetId && kpis.length > 0 && (
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(200px,1fr))', gap: 14 }}>
                         {kpis.map((kpi, i) => (
-                            <div key={i} onClick={() => handleKpiClick(kpi.label)} style={{ background: 'rgba(15,23,42,0.8)', border: '1px solid rgba(52,211,153,0.15)', borderRadius: 14, padding: '16px 20px', display: 'flex', alignItems: 'center', gap: 14, animation: 'fadeUp 0.3s ease both', animationDelay: `${i * 50}ms`, cursor: 'pointer', transition: 'all 0.2s' }} onMouseEnter={(e) => { e.currentTarget.style.transform = 'translateY(-2px)'; e.currentTarget.style.boxShadow = '0 10px 25px -5px rgba(0,0,0,0.5), 0 0 15px rgba(52,211,153,0.3)'; }} onMouseLeave={(e) => { e.currentTarget.style.transform = 'translateY(0)'; e.currentTarget.style.boxShadow = 'none'; }}>
+                            <div key={i} onClick={() => handleKpiClick(kpi)} style={{ background: 'rgba(15,23,42,0.8)', border: '1px solid rgba(52,211,153,0.15)', borderRadius: 14, padding: '16px 20px', display: 'flex', alignItems: 'center', gap: 14, animation: 'fadeUp 0.3s ease both', animationDelay: `${i * 50}ms`, cursor: 'pointer', transition: 'all 0.2s' }} onMouseEnter={(e) => { e.currentTarget.style.transform = 'translateY(-2px)'; e.currentTarget.style.boxShadow = '0 10px 25px -5px rgba(0,0,0,0.5), 0 0 15px rgba(52,211,153,0.3)'; }} onMouseLeave={(e) => { e.currentTarget.style.transform = 'translateY(0)'; e.currentTarget.style.boxShadow = 'none'; }}>
                                 <div style={{ fontSize: 28, lineHeight: 1 }}>{kpi.icon}</div>
                                 <div>
                                     <div style={{ fontSize: 22, fontWeight: 700, color: '#34d399', lineHeight: 1 }}>

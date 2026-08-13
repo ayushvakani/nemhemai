@@ -83,8 +83,8 @@ def _base_style(config: dict, palette_idx: int) -> dict:
                 "areaColor":"rgba(30,41,59,0.8)","borderColor":"rgba(255,255,255,0.15)","borderWidth":0.8
             })
             s.setdefault("emphasis",{}).setdefault("itemStyle",{}).update({"areaColor":p[0]["color"]})
-        elif t in ("scatter",):
-            s.setdefault("itemStyle",{}).update({"color":p[0]["color"],"opacity":0.8})
+        elif t in ("bar",):
+            s.setdefault("itemStyle",{}).update({"color":p[0]["color"],"opacity":0.8, "borderRadius": [4, 4, 0, 0]})
         elif t == "radar":
             s.setdefault("lineStyle",{}).update({"color":p[0]["color"]})
             s.setdefault("itemStyle",{}).update({"color":p[0]["color"]})
@@ -108,12 +108,21 @@ def schema_text(cache, df):
     return "\n".join(lines)
 
 def best_cat(cache, df, exclude=None):
-    """Pick the most useful categorical column (highest unique count > 1 in current df, not excluded)."""
+    """Pick a useful categorical column (moderate cardinality, >1 and <= 50 unique values)."""
     cats = [c for c in cache["columns"]
             if c["dtype"] in ("categorical","text") 
-            and df[c["name"]].nunique() > 1
+            and 1 < df[c["name"]].nunique() <= 50
             and (exclude is None or c["name"] != exclude)]
-    if not cats: return None
+    
+    if not cats:
+        # Fallback if no columns are under 50: just take the lowest cardinality one
+        fallback_cats = [c for c in cache["columns"]
+                         if c["dtype"] in ("categorical","text") 
+                         and df[c["name"]].nunique() > 1
+                         and (exclude is None or c["name"] != exclude)]
+        if not fallback_cats: return None
+        return min(fallback_cats, key=lambda c: df[c["name"]].nunique())["name"]
+        
     return max(cats, key=lambda c: df[c["name"]].nunique())["name"]
 
 def best_num(cache, df, exclude=None):
@@ -170,7 +179,8 @@ def build_kpis(cache, df):
             "value": f"{val:,.0f}" if val == int(val) else f"{val:,.2f}",
             "sub": f"Avg {mean:,.2f} · {df[col].count():,} rows",
             "trend": trend,
-            "trend_color": trend_color
+            "trend_color": trend_color,
+            "metric_col": col
         })
     return kpis
 
@@ -404,7 +414,7 @@ async def auto_charts(payload: Dict[str,Any]):
 
 # ─── PHASE 2: LLM Batch→Trickle SSE ─────────────────────────────────────────
 RECIPE_PROMPT = """You are a Data Visualization Expert.
-Analyze the schema below and generate a JSON array of exactly 13 chart "recipes".
+Analyze the schema below and generate a JSON array of exactly 11 chart "recipes".
 We will use these recipes to aggregate the actual data in Python.
 
 DATASET SCHEMA:
@@ -414,8 +424,8 @@ RULES:
 1. Output ONLY a valid JSON array of objects. NO markdown formatting, NO explanations. Start directly with [
 2. Each recipe MUST have this exact structure:
    {{"title": "Descriptive Title", "type": "funnel", "x_column": "Exact_Column_Name", "y_column": "Exact_Column_Name", "aggregation": "sum"}}
-3. Your JSON array MUST contain EXACTLY 13 objects.
-4. Each object MUST use a DIFFERENT "type" from this exact list: ["map", "gauge", "area", "line", "pie", "horizontalBar", "kpi", "scatter", "histogram", "funnel", "dualLine", "heatmap", "stackedArea"]. You must use ALL 13 types exactly once.
+3. Your JSON array MUST contain EXACTLY 11 objects.
+4. Each object MUST use a DIFFERENT "type" from this exact list: ["map", "gauge", "area", "line", "pie", "doughnut", "bar", "horizontalBar", "funnel", "heatmap", "stackedArea"]. You must use ALL 11 types exactly once.
 5. For "map", include an extra key "map_region" (either "world" or "India"). The x_column for "map" MUST strictly be a State/Province column (DO NOT use Country, Region, or City columns) to properly color individual states on a national map.
 6. Valid "aggregation" values: sum, avg, count
 7. Use REAL column names from the schema. Check spelling carefully.
@@ -490,11 +500,21 @@ async def auto_charts_stream(dataset_id: str, state_filter: Optional[str] = None
             elif state_filter:
                 modified_prompt = RECIPE_PROMPT.replace(
                     "The x_column for \"map\" MUST strictly be a State/Province column (DO NOT use Country, Region, or City columns) to properly color individual states on a national map.",
-                    f"Since we are filtered to {state_filter}:\n- For the 'map' chart ONLY, the x_column MUST be a 'City' or 'District' column so ECharts can match exact map geometry (e.g., 'Pune', 'Surat'). DO NOT use 'Region' for the map.\n- For ALL OTHER 9 charts, you MUST strictly use the 'Region' column as the x_column to break down the data by region!"
+                    f"Since we are filtered to {state_filter}:\n- For the 'map' chart ONLY, the x_column MUST be a 'City' or 'District' column so ECharts can match exact map geometry (e.g., 'Pune', 'Surat'). DO NOT use 'Region' for the map.\n- For ALL OTHER charts, you MUST strictly use the 'Region' column as the x_column to break down the data by region!"
                 )
                 prompt = modified_prompt.format(schema=stext)
             else:
-                prompt = RECIPE_PROMPT.format(schema=stext)
+                geo_info = check_geo(dataset_id)
+                if geo_info.get("geo_type") == "none":
+                    modified_prompt = RECIPE_PROMPT.replace(
+                        '["map"', '["dualLine"'
+                    ).replace(
+                        '5. For "map", include an extra key "map_region" (either "world" or "India"). The x_column for "map" MUST strictly be a State/Province column (DO NOT use Country, Region, or City columns) to properly color individual states on a national map.',
+                        '5. For "dualLine", you should try to compare two numeric columns on the same chart if possible.'
+                    )
+                    prompt = modified_prompt.format(schema=stext)
+                else:
+                    prompt = RECIPE_PROMPT.format(schema=stext)
 
             # ── Call Ollama with true async streaming ──
             from config import OLLAMA_BASE_URL
@@ -533,7 +553,9 @@ async def auto_charts_stream(dataset_id: str, state_filter: Optional[str] = None
                                     y_col = recipe.get("y_column")
                                     agg_type = recipe.get("aggregation", "sum")
                                     title = recipe.get("title", f"Chart {recipe_index}")
-                                    
+                                    if ch_type == "heatmap":
+                                        title = "Numeric Correlation Heatmap"
+                                        
                                     # Heatmap doesn't strictly need x/y cols from LLM
                                     if ch_type != "heatmap":
                                         col_map = {str(c).lower(): str(c) for c in df.columns}
@@ -580,7 +602,7 @@ async def auto_charts_stream(dataset_id: str, state_filter: Optional[str] = None
                                         
                                         if ch_type == "kpi":
                                             val = agg[y_col].sum() if agg_type == "sum" else (agg[y_col].mean() if agg_type in ["avg","mean"] else agg[y_col].count())
-                                            kpi_obj = {"label": title, "value": f"{val:,.2f}", "sub": f"Aggregated {y_col}", "icon": "📊", "color": "blue"}
+                                            kpi_obj = {"label": title, "value": f"{val:,.2f}", "sub": f"Aggregated {y_col}", "icon": "📊", "color": "blue", "metric_col": y_col}
                                             payload_dict = {'kpi': kpi_obj}
                                             cache["phase2_charts"].append(payload_dict)
                                             yield f"data: {json.dumps(payload_dict)}\n\n"
@@ -611,32 +633,51 @@ async def auto_charts_stream(dataset_id: str, state_filter: Optional[str] = None
                                             order = 10 ** math.floor(math.log10(raw_max))
                                             max_val = int(math.ceil(raw_max / order) * order)
                                             chart_config = {
-                                                "series": [{
-                                                    "type": "gauge",
-                                                    "max": max_val,
-                                                    "axisLabel": {
-                                                        "show": True,
-                                                        "color": "#94a3b8",
-                                                        "distance": 15,
-                                                        "fontSize": 10
+                                                "legend": {
+                                                    "data": ["Low (0-30%)", "Medium (30-70%)", "High (70-100%)"],
+                                                    "bottom": 0,
+                                                    "textStyle": {"color": "#94a3b8", "fontSize": 10},
+                                                    "itemWidth": 10,
+                                                    "itemHeight": 10
+                                                },
+                                                "series": [
+                                                    {
+                                                        "type": "pie",
+                                                        "radius": 0,
+                                                        "label": {"show": False},
+                                                        "labelLine": {"show": False},
+                                                        "data": [
+                                                            {"name": "Low (0-30%)", "value": 0, "itemStyle": {"color": "#f87171"}},
+                                                            {"name": "Medium (30-70%)", "value": 0, "itemStyle": {"color": "#fbbf24"}},
+                                                            {"name": "High (70-100%)", "value": 0, "itemStyle": {"color": "#34d399"}}
+                                                        ]
                                                     },
-                                                    "axisLine": {
-                                                        "lineStyle": {
-                                                            "width": 10,
-                                                            "color": [[0.3, "#f87171"], [0.7, "#fbbf24"], [1, "#34d399"]]
-                                                        }
-                                                    },
-                                                    "data": [{"value": val, "name": str(y_col)}],
-                                                    "progress": {"show": False}, 
-                                                    "detail": {"valueAnimation": True, "formatter": "{value}", "fontSize": 24, "color": "#f8fafc", "offsetCenter": [0, "60%"]},
-                                                    "title": {"show": True, "fontSize": 12, "color": "#94a3b8", "offsetCenter": [0, "30%"]}
-                                                }]
+                                                    {
+                                                        "type": "gauge",
+                                                        "max": max_val,
+                                                        "splitNumber": 4,
+                                                        "axisLabel": {
+                                                            "show": True,
+                                                            "color": "#94a3b8",
+                                                            "distance": 20,
+                                                            "fontSize": 10
+                                                        },
+                                                        "axisLine": {
+                                                            "lineStyle": {
+                                                                "width": 12,
+                                                                "color": [[0.3, "#f87171"], [0.7, "#fbbf24"], [1, "#34d399"]]
+                                                            }
+                                                        },
+                                                        "data": [{"value": val, "name": str(y_col)}],
+                                                        "progress": {"show": False}, 
+                                                        "detail": {"valueAnimation": True, "formatter": "{value}", "fontSize": 20, "color": "#f8fafc", "offsetCenter": [0, "60%"]},
+                                                        "title": {"show": True, "fontSize": 12, "color": "#94a3b8", "offsetCenter": [0, "30%"]}
+                                                    }
+                                                ]
                                             }
-                                        elif ch_type == "horizontalBar":
+                                        elif ch_type == "doughnut":
                                             chart_config = {
-                                                "xAxis": {"type": "value"},
-                                                "yAxis": {"type": "category", "data": x_data[::-1]},
-                                                "series": [{"type": "bar", "data": y_data[::-1]}]
+                                                "series": [{"type": "pie", "radius": ["40%", "70%"], "data": [{"name": str(x), "value": y} for x, y in zip(x_data, y_data)]}]
                                             }
                                         elif ch_type == "area":
                                             chart_config = {
@@ -644,17 +685,17 @@ async def auto_charts_stream(dataset_id: str, state_filter: Optional[str] = None
                                                 "yAxis": {"type": "value"},
                                                 "series": [{"type": "line", "areaStyle": {}, "data": y_data}]
                                             }
-                                        elif ch_type == "scatter":
+                                        elif ch_type == "bar":
                                             chart_config = {
                                                 "xAxis": {"type": "category", "data": x_data},
                                                 "yAxis": {"type": "value"},
-                                                "series": [{"type": "scatter", "data": y_data, "symbolSize": 14, "itemStyle": {"opacity": 0.8}}]
+                                                "series": [{"type": "bar", "data": y_data}]
                                             }
-                                        elif ch_type == "histogram":
+                                        elif ch_type == "horizontalBar":
                                             chart_config = {
-                                                "xAxis": {"type": "category", "data": x_data},
-                                                "yAxis": {"type": "value"},
-                                                "series": [{"type": "bar", "data": y_data, "barWidth": "99.5%"}]
+                                                "xAxis": {"type": "value"},
+                                                "yAxis": {"type": "category", "data": x_data[::-1]},
+                                                "series": [{"type": "bar", "data": y_data[::-1]}]
                                             }
                                         elif ch_type == "funnel":
                                             chart_config = {
@@ -838,7 +879,7 @@ USER REQUEST: {prompt_text}
 RULES:
 - Output ONLY a single JSON object. NO markdown. Start with {{
 - Structure: {{"title": "Descriptive Title", "type": "funnel", "x_column": "Exact_Column", "y_column": "Exact_Column", "aggregation": "sum"}}
-- Valid types: bar, line, pie, area, scatter, funnel
+- Valid types: bar, line, pie, area, horizontalBar, doughnut, funnel
 - Valid aggregations: sum, avg, count
 - Use REAL column names from schema.
 
@@ -861,6 +902,8 @@ JSON ONLY:"""
         y_col = recipe.get("y_column")
         agg_type = recipe.get("aggregation", "sum")
         title = recipe.get("title", f"Query: {prompt_text}")
+        if ch_type == "heatmap":
+            title = "Numeric Correlation Heatmap"
         
         col_map = {str(c).lower(): str(c) for c in df.columns}
         x_col = col_map.get(str(x_col).lower(), x_col)
@@ -1063,6 +1106,16 @@ async def reaggregate_chart(payload: Dict[str,Any]):
         chart_config = {
             "series": [{"type": "funnel", "data": [{"name": str(x), "value": y} for x, y in zip(x_data, y_data)], "label": {"position": "inside", "color": "#0f172a", "fontWeight": "bold"}}]
         }
+    elif ch_type == "doughnut":
+        chart_config = {
+            "series": [{"type": "pie", "radius": ["40%", "70%"], "data": [{"name": str(x), "value": y} for x, y in zip(x_data, y_data)]}]
+        }
+    elif ch_type == "horizontalBar":
+        chart_config = {
+            "xAxis": {"type": "value"},
+            "yAxis": {"type": "category", "data": x_data[::-1]},
+            "series": [{"type": "bar", "data": y_data[::-1]}]
+        }
     else:
         chart_config = {
             "xAxis": {"type": "category", "data": x_data},
@@ -1110,6 +1163,12 @@ async def kpi_drilldown(payload: Dict[str, Any]):
     # Find date column
     date_cols = [c["name"] for c in cache.get("columns", []) if c.get("dtype") == "datetime"]
     date_col = date_cols[0] if date_cols else None
+    
+    if not date_col:
+        for col in df.columns:
+            if "date" in col.lower():
+                date_col = col
+                break
     
     charts = []
     
